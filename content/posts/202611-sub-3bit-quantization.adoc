@@ -1,0 +1,197 @@
+---
+title: "Below 3 Bits per Weight: Lessons from Quantizing Language Models"
+date: 2026-11-25T20:00:00-08:00
+author: "Thamme Gowda"
+summary: "Start with two weights per byte, then ask what changes when we fit three or four. A visual introduction to vector quantization, what the translation experiments show, and how to revisit four-bit quality."
+description: "An introduction to sub-3-bit language model quantization, with translation experiments and a look at how smaller weights change the memory budget for inference."
+slug: "sub-3bit-quantization"
+url: "/posts/2026/11/sub-3bit-quantization/"
+tags: ["Machine Learning", "LLM Inference", "Quantization", "Systems"]
+categories: ["Note"]
+ShowToc: true
+TocOpen: false
+cover:
+  image: "/images/sub-3bit-quantization/pareto-chrf.svg"
+  alt: "Translation quality versus estimated bits per weight for several quantization recipes"
+  hiddenInSingle: true
+  relative: false
+---
+At four bits, a model weight can be rounded to one of sixteen values. Two weights take one byte.
+But what if we use that byte to choose a *pair* of values together, rather than choosing each value separately?
+
+That is a useful starting point for going beyond the link:/posts/2026/08/llm-fast-inference/[four-bit quantization from my previous post].
+*Weights* are the numbers a model learns during training. *Quantization* replaces them with compact approximations.
+When a model contains billions of weights, saving even one bit per weight can free gigabytes of memory.
+I wanted to see how far I could push that compression using only the saved model weights: no retraining and no example prompts to tune the quantizer. That's what I mean by *data-free quantization*.
+The translation examples came later, to test whether the compressed weights still worked.
+
+There are two questions here: can grouping weights improve quality at the *same* four-bit budget, and what happens when we put *more* weights in a byte?
+The first is a new experiment to run. The second motivated the sub-three-bit experiments below.
+
+== Start with VQ2D: four bits per weight, but different choices
+
+Rounding one weight at a time is called *scalar quantization*. *Vector quantization* (VQ) rounds a short list of weights together.
+A *codebook* is a shared table of the lists we can choose from. Each list is one entry, and its position in the table is its *index*.
+A byte has eight bits, so it can select any of 256 entries, numbered 0 through 255.
+
+Ordinary four-bit scalar quantization (Q4) rounds each weight independently to one of 16 values on a number line.
+For two weights, we store two four-bit codes: *4 + 4 = 8 bits*, with *16 × 16 = 256 possible pairs*.
+VQ2D instead treats the two weights as one point on a map and stores one eight-bit code for the closest pair.
+It has the same number of choices, but it does not have to combine two independent choices.
+It can put more entries near the center, where pairs of small weights are common, and fewer in the far corners.
+
+[.wide-figure]
+.Same byte, different decisions. On the left, Q4 rounds each example weight on its own number line and stores two four-bit codes. On the right, VQ2D chooses one pair and stores one eight-bit code. Crosses mark the inputs; rings mark the chosen approximations. Values are measured in standard deviations (σ), a measure of how spread out the weights are. The Q4 spacing was selected to minimize squared error on the same synthetic Gaussian samples used to fit VQ2D. This is an illustration, not a language-model evaluation.
+image::/images/sub-3bit-quantization/vq2d-codebook.svg[alt="Two Q4 number lines each select one of 16 values, while VQ2D jointly selects one of 256 pairs for the same input weights",link="/images/sub-3bit-quantization/vq2d-codebook.svg"]
+
+To compress a pair, find the closest entry and store its index. To reconstruct it, look up the two values at that index and apply the group's *scale*, a shared multiplier that sets their numerical range.
+For example, code `37` means "use entry 37," not "both weights have value 37."
+
+VQ2D is therefore analogous to Q4 in *weight-code storage*: eight bits for two weights, or four bits per weight.
+It is not the same quantizer. Scales and the shared codebook also take space, so a fair size comparison must count those bytes too.
+Nor does a more flexible codebook guarantee better generated text; that is the experiment we need to run.
+
+== Then fit three or four weights in the same byte
+
+Nothing about the index requires an entry to contain exactly two values.
+The same byte can select a triplet or a quadruplet:
+
+[cols="1,1,1,1",options="header"]
+|===
+| Format | Entries in the table | Weights per entry | Bits per weight, before scales
+
+| VQ2D | 256 | 2 | 4.00
+| VQ3D | 256 | 3 | 2.67
+| VQ4D | 256 | 4 | 2.00
+|===
+
+The letters "2D," "3D," and "4D" count the weights in each entry, not its bit width.
+VQ3D fits *more* weights per byte than VQ2D, and VQ4D fits more still.
+The price is that 256 entries must cover a greater variety of possible groups.
+
+[.wide-figure]
+.The existing VQ3D and VQ4D codebooks, with all 256 entries shown. On the left, each point is a triplet in 3D space, projected onto the page. On the right, each tile is a quadruplet: its four colored squares represent the four weight values. Blue is negative, orange is positive, and near-white is near zero.
+image::/images/sub-3bit-quantization/vq3d-vq4d-codebooks.svg[alt="All 256 VQ3D entries as a 3D point cloud and all 256 VQ4D entries as a 16-by-16 grid of four-value color tiles",link="/images/sub-3bit-quantization/vq3d-vq4d-codebooks.svg"]
+
+I built the VQ3D and VQ4D tables by clustering synthetic samples from a Gaussian (bell-shaped) distribution, not from a particular model.
+The entries come in opposite pairs: for every group of values, the table also offers their negatives.
+That lets one bit choose the sign and the remaining seven bits choose one of 128 stored groups, for 256 choices in total.
+Both formats keep a whole index in one byte; neither needs to assemble an index from bits crossing a byte boundary.
+
+The downloadable link:/images/sub-3bit-quantization/codebooks.json[numerical tables and fitting settings] distinguish the proposed VQ2D illustration from the existing VQ3D/VQ4D tables. The original seed and sample count for those existing tables were not recorded; the figures use the stored numbers rather than pretending to reproduce that fit exactly.
+
+== Spread out large weights before rounding
+
+The codebook works best when the weights resemble the distribution it was designed for.
+Weights are usually arranged in matrices, or grids of numbers, and some rows or columns can contain much larger values than others.
+My four-bit recipe shared a scale across a group.
+If one number is unusually large, you can increase the scale and make the gaps between values wider, or clip that number and accept a larger error there.
+This becomes especially limiting at two bits, where a scalar quantizer has only four choices.
+
+A *Hadamard transform* mixes numbers through a fixed pattern of additions and subtractions. Think of it as a rotation: it changes how the weights are represented without throwing away information.
+Mixing within rows can still leave some rows with much larger weights than others.
+I mixed along rows and columns, in groups of 64, to spread the influence of large weights across each 64-by-64 tile.
+The transformed weights need not follow a perfect bell curve; what matters here is that fewer individual entries dominate the range.
+When the model uses the matrix, it applies corresponding rotations to its inputs and outputs. It's the rounding after the rotation, not the rotation itself, that loses information.
+
+Combining Hadamard mixing with vector codebooks has important prior art, including https://arxiv.org/abs/2402.04396[QuIP#]; https://arxiv.org/abs/2406.11235[QTIP] encodes longer groups using sequences of linked codes.
+The experiments here explore small, byte-sized codebooks within that broader line of work, not a new invention of vector quantization.
+
+== Keep the scale cheap, and preserve the size of the signal
+
+The codebook describes the *shape* of a group of weights. A scale puts it back into the right numerical range.
+Instead of storing a full-size scale for every small group, I stored one 32-bit scale per row and a small multiplier for each group. The actual scale is their product.
+With an 8-bit multiplier per 48 weights for VQ3D and per 64 weights for VQ4D, the formats come to about *2.84* and *2.14 bits per weight*, respectively, including those scales.
+
+How you choose the scale matters as much as how you store it.
+For a fixed set of rounded values, minimizing the sum of squared differences can shrink the entire group: shrinking a bad approximation sometimes makes it numerically closer without fixing its shape.
+An alternative is to scale the reconstruction so its overall magnitude matches the original's. Here, magnitude is the square root of the sum of squared weights.
+I call this *variance-preserving scaling*. It targets the weight group's magnitude before rounding the scale itself; it does not promise to preserve the variance of every layer's output.
+
+== How well did the model translate?
+
+I tested Gemma-4-E2B-it on English-to-French translation using the WMT24pp dataset.
+I rounded and reconstructed the weights in the model's 245 linear matrices, leaving the rest of the model unchanged.
+This is called *fake quantization*: the Kidi inference engine generated real translations with reconstructed weights stored in the original 16-bit format (bfloat16, or BF16).
+It tests the quality cost of rounding, not the actual memory use or speed of packed weights.
+
+*chrF* scores how well short sequences of characters in a translation overlap with a human reference. Higher is better, on a scale from 0 to 100.
+I also tracked *relative weight error* (RelW%): divide the magnitude of the reconstruction error by the magnitude of the original weights and express it as a percentage. Lower means the numbers are closer.
+It does not necessarily mean the translations are better.
+
+I saw this clearly in an initial 30-sentence test. https://arxiv.org/abs/2509.22944[SINQ], a method that rescales rows and columns before rounding, moved 3-bit RelW% from 19.91% to 20.12%. That's slightly *worse*.
+Yet chrF went from 41.15 to 60.75. Looking only at the weight error would have led me to reject a useful change.
+In a separate test, changing only the scale rule to preserve magnitude raised chrF from 37.45 to 50.74 at the same bit cost.
+
+=== Where extra bits helped
+
+In the main comparison I used 100 sentences and picked the most likely next token (a piece of text) at every step.
+The compressed recipes kept *attention*, the part of the model that looks at other tokens, at four bits.
+Most of the changes were in the *feed-forward block*, the part that processes each token separately.
+Within that block, the *down projection* is the matrix that sends the result back to the model's main signal.
+
+The scores below are from Gemma. The bit costs are *estimates* for applying the same recipes to a separate 26-billion-weight mixture-of-experts model, where each token uses only a subset of the available feed-forward blocks.
+That distinction matters: the table is not a quality or memory benchmark of the larger model.
+
+[cols="3,1,1",options="header"]
+|===
+| Recipe | Est. bits per weight | chrF
+
+| Original 16-bit weights | 16.00 | 64.12
+| Scalar baseline: a mix of 2-bit and 4-bit weights | 2.93 | 57.44
+| Mixed scalar formats with power-of-two scales | 2.93 | 45.77
+| VQ4D throughout the feed-forward blocks, with smaller scale groups | 2.42 | 54.70
+| VQ4D with more precision in down projections and at the first and last layers | 2.80 | 59.44
+| VQ3D throughout the feed-forward blocks | 2.88 | 61.40
+| *VQ3D with a 3-bit down projection* | *2.99* | *62.48*
+| 3-bit scalar weights throughout the feed-forward blocks | 3.26 | 63.47
+|===
+
+[.wide-figure]
+.Measured translation scores and estimated weight costs. The dashed line is the 16-bit reference score, not a point on the horizontal axis.
+image::/images/sub-3bit-quantization/pareto-chrf.svg[alt="VQ3D with a 3-bit down projection scores 62.48 at an estimated 2.99 bits per weight, compared with 64.12 for the 16-bit reference",link="/images/sub-3bit-quantization/pareto-chrf.svg"]
+
+The best result below three bits in this comparison came from changing just the down projection in the VQ3D recipe.
+Its 3-bit scalar quantizer used *alternating least squares*: it alternated between choosing a code for each weight and refitting the shared scale.
+That change moved the score from 61.40 to 62.48, within 1.64 points of the 16-bit reference.
+The 3-bit scalar recipe was closer still, but its average exceeded three bits once scales and higher-precision weights were counted.
+
+These results are from one model, one task, and a small test set. They show where the larger differences were in this experiment, not which recipe will win on other tasks or whether the smallest gaps would hold up on a larger sample.
+
+== Back to four bits: can VQ2D improve on the earlier result?
+
+My https://aclanthology.org/2026.wmt-main.136/[WMT26 paper] found a small quality loss from four-bit quantization of *Gemma-3-12B-it* under sensitive translation metrics, even when other metrics left the difference unresolved.
+The Gemma-4 experiments above do not reproduce that finding: the model, test data, and metrics differ.
+
+The next step is a narrower comparison on the original model and translation directions:
+
+* *BF16*, the original 16-bit weights, as the reference.
+* *Q8*, eight-bit weights, as a higher-precision control.
+* *Asymmetric Q4 with mean-squared-error (MSE) clipping*, the strong scalar baseline. Asymmetric means the grid can shift away from zero; MSE clipping chooses its range to minimize average squared reconstruction error.
+* *VQ2D*, one frozen candidate using 256 pairs, with scales and codebook storage included in its size.
+
+I will use the https://github.com/thammegowda/wmt26-model-compression[public evaluation setup] without depending on the private Tahoma runtime.
+The primary metric will be *MetricX24-XXL*, which scores translation errors using a learned model and a human reference; lower is better.
+*CometKiwi-XXL*, a learned metric that compares the translation with its source without needing a reference, will provide a cross-check; higher is better.
+
+We also need uncertainty estimates, not just a table of averages.
+In *paired bootstrap resampling*, we repeatedly draw the same evaluation items for both systems and compare their scores. Keeping the samples paired helps separate a system difference from the effect of getting an easier or harder sample.
+Because several paragraphs can come from the same document, the new analysis will resample whole documents together.
+
+The first question is whether VQ2D improves on asymmetric Q4, not whether we can call it lossless.
+If a difference from BF16 is unresolved, that alone does not establish equivalence.
+These are planned experiments; there are no Gemma-3 VQ2D scores to report yet.
+
+== What to do with the bytes you save
+
+The weights are only one part of what a model needs in memory. The *key-value cache* (KV cache) stores information about earlier tokens so attention can reuse it instead of computing it again. It generally grows with context length and the number of requests being served.
+
+A natural next experiment is to mix VQ3D and VQ4D within a model: use the smaller format where it does little harm, and save the extra bits for sensitive matrices.
+As a rule of thumb, saving half a bit per weight on a 26-billion-weight model saves about 1.6 GB of weight storage.
+That might make room for longer prompts or more requests, but how much depends on the runtime, the cache format, and the rest of its memory use.
+
+Less memory does not automatically mean more speed, either. In a separate Kidi test on an Apple M5, I kept the Inkling-2-Mini weights fixed and changed only the cache format.
+After one-time startup compilation, Kidi processed an 8,748-token prompt at about 430 tokens per second with a VQ3D cache, versus 453 with an 8-bit integer cache. Generation after that prompt ran at 29.8 versus 32.3 tokens per second.
+Those are measurements of two cache implementations on one machine, not speed results for the weight recipes above.
+
+Below three bits, the question isn't just how much the weights change. It's which changes the model can tolerate, and what the saved memory buys in the system where it runs.
